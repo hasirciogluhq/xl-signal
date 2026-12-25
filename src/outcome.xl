@@ -1,0 +1,40 @@
+// The two types the calls return. They are the package's own, not std's `Result` and `Option`, because std's import the strings and
+// the allocator, which a target without an OS does not have: this package must build for every target. They have the shape of
+// std's, so `?` works on them and a `switch` reads them the same way.
+
+/// A value or an error.
+export enum Outcome<T, E> {
+    Ok(T)
+    Err(E)
+}
+
+impl<T, E> Outcome<T, E> {
+    fn isOk(self: *Outcome<T, E>) -> bool {
+        switch *self {
+            case Outcome.Ok(v) { return true }
+            case Outcome.Err(e) { return false }
+        }
+    }
+
+    fn isErr(self: *Outcome<T, E>) -> bool {
+        switch *self {
+            case Outcome.Ok(v) { return false }
+            case Outcome.Err(e) { return true }
+        }
+    }
+}
+
+/// A value or nothing.
+export enum Maybe<T> {
+    None
+    Some(T)
+}
+
+impl<T> Maybe<T> {
+    fn isSome(self: *Maybe<T>) -> bool {
+        switch *self {
+            case Maybe.Some(v) { return true }
+            case Maybe.None { return false }
+        }
+    }
+}

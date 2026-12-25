@@ -1,0 +1,6 @@
+[package]
+name = "xl-signal"
+description = "OS signals and console events: named, portable, safe to receive"
+root = "src"
+
+[dependencies]

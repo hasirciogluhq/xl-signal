@@ -1,0 +1,34 @@
+name: ci
+
+# Runs test/run.sh on Linux and Windows (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      run: test/run.sh
+
+  # Targets without a runner (macOS, Windows arm64) must at least type-check. The freestanding ones have no OS, so only the
+  # package itself is checked there: the tests need std's testing module, which needs an OS.
+  typecheck:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      runners: '["ubuntu-24.04"]'
+      run: |
+        for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-msvc; do
+          for f in src/index.xl test/*.test.xl examples/*.xl; do
+            echo "$target $f"
+            xl check --target "$target" "$f"
+          done
+        done
+        for target in x86_64-unknown-none thumbv7em-none-eabihf; do
+          echo "$target src/index.xl"
+          xl check --target "$target" src/index.xl
+        done

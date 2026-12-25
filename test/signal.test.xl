@@ -1,0 +1,219 @@
+// Tests on the OS of this target. They signal this process only, and only the events that are harmless to a test process.
+from "std" import Suite, T, Vec, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "std/sys/poll" import Poller
+from "../src/index" import Event, Error, Sig, Subscription, Outcome, Maybe, subscribe, signalOf, signalNumber, has, raise, send, pid
+from "../src/index" import ignore, restoreDefault, block, unblock, shutdown, deliver
+
+fn ok<T>(r: Outcome<T, Error>) -> bool {
+    switch r {
+        case Outcome.Ok(v) { return true }
+        case Outcome.Err(e) { return false }
+    }
+}
+
+/// 0 for Ok; 1 Reserved, 2 Invalid, 3 Busy, 4 Unsupported, 5 Full, 6 WouldBlock, 7 Os.
+fn kindOf<T>(r: Outcome<T, Error>) -> i32 {
+    switch r {
+        case Outcome.Ok(v) { return 0 }
+        case Outcome.Err(e) {
+            switch e {
+                case Error.Reserved { return 1 }
+                case Error.Invalid { return 2 }
+                case Error.Busy { return 3 }
+                case Error.Unsupported { return 4 }
+                case Error.Full { return 5 }
+                case Error.WouldBlock { return 6 }
+                default { return 7 }
+            }
+        }
+    }
+}
+
+/// The signal of a result; a number no signal has when the call failed.
+fn sigOf(r: Outcome<Sig, Error>) -> Sig {
+    switch r {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) { return Sig { n: -1000 } }
+    }
+}
+
+/// The number of an event a poll gave, -1 for none.
+fn valueOf(m: Maybe<Sig>) -> i32 {
+    switch m {
+        case Maybe.Some(s) { return s.n }
+        case Maybe.None { return -1 }
+    }
+}
+
+/// The number of an event a wait gave, -1 for none, -2 for an error.
+fn taken(r: Outcome<Maybe<Sig>, Error>) -> i32 {
+    switch r {
+        case Outcome.Ok(m) { return valueOf(m) }
+        case Outcome.Err(e) { return -2 }
+    }
+}
+
+/// A subscription, or a closed one when the call failed (the test fails on what it expects from it).
+fn subscription(t: *T) -> Subscription {
+    switch subscribe() {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) {
+            expectTrue(t, false)
+            return Subscription()
+        }
+    }
+}
+
+fn names(t: *T) {
+    expectTrue(t, has(Event.Interrupt))
+    expectTrue(t, ok(signalOf(Event.Interrupt)))
+    #if os == "windows"
+    expectFalse(t, has(Event.User1))
+    #else
+    expectTrue(t, has(Event.User1))
+    expectFalse(t, has(Event.Break))
+    #endif
+}
+
+/// KILL, STOP and the synchronous faults are refused; numbers outside the target are invalid.
+fn refused(t: *T) {
+    #if os != "windows"
+    expectEq(t, kindOf(signalNumber(9)) as i64, 1)
+    expectEq(t, kindOf(signalNumber(11)) as i64, 1)
+    expectEq(t, kindOf(signalNumber(0)) as i64, 2)
+    expectEq(t, kindOf(signalNumber(64)) as i64, 2)
+    expectEq(t, kindOf(signalNumber(sigOf(signalOf(Event.User1)).n)) as i64, 0)
+    #endif
+}
+
+fn timeouts(t: *T) {
+    local s = subscription(t)
+    expectEq(t, taken(s.waitTimeout(0)) as i64, -1)
+    expectEq(t, taken(s.waitTimeout(20)) as i64, -1)
+}
+
+/// A signal raised in this thread is seen by the subscription, and the subscription takes it once.
+fn raised(t: *T) {
+    #if os != "windows"
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.User1))
+    expectTrue(t, ok(s.add(sig)))
+    expectTrue(t, ok(raise(sig)))
+    expectEq(t, valueOf(s.poll()) as i64, sig.n as i64)
+    expectEq(t, valueOf(s.poll()) as i64, -1)
+    #endif
+}
+
+/// Two subscriptions take the same signal: each gets it, and dropping one leaves the other.
+fn twoSubscriptions(t: *T) {
+    #if os != "windows"
+    local a = subscription(t)
+    local b = subscription(t)
+    local sig = sigOf(signalOf(Event.User2))
+    expectTrue(t, ok(a.add(sig)))
+    expectTrue(t, ok(b.add(sig)))
+    expectTrue(t, ok(raise(sig)))
+    expectEq(t, valueOf(a.poll()) as i64, sig.n as i64)
+    expectEq(t, valueOf(b.poll()) as i64, sig.n as i64)
+    a.drop()
+    expectTrue(t, ok(raise(sig)))
+    expectEq(t, taken(b.waitTimeout(1000)) as i64, sig.n as i64)
+    #endif
+}
+
+/// A blocked signal stays pending until it is unblocked.
+fn blocked(t: *T) {
+    #if os != "windows"
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.User1))
+    expectTrue(t, ok(s.add(sig)))
+    expectTrue(t, ok(block(sig)))
+    expectTrue(t, ok(raise(sig)))
+    expectEq(t, valueOf(s.poll()) as i64, -1)
+    expectTrue(t, ok(unblock(sig)))
+    expectEq(t, taken(s.waitTimeout(1000)) as i64, sig.n as i64)
+    #endif
+}
+
+/// `send` to this process goes through the OS and comes back through the handler.
+fn sent(t: *T) {
+    #if os != "windows"
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.User2))
+    expectTrue(t, ok(s.add(sig)))
+    expectTrue(t, ok(send(pid(), sig)))
+    expectEq(t, taken(s.waitTimeout(1000)) as i64, sig.n as i64)
+    #endif
+}
+
+/// An ignored signal cannot be taken, and a dropped subscription restores the ignore it found (not the default).
+fn restoresIgnore(t: *T) {
+    #if os != "windows"
+    local sig = sigOf(signalOf(Event.User2))
+    expectTrue(t, ok(ignore(sig)))
+    local s = subscription(t)
+    expectTrue(t, ok(s.add(sig)))
+    expectEq(t, kindOf(ignore(sig)) as i64, 3)
+    s.drop()
+    expectTrue(t, ok(raise(sig)))         // still ignored: a default action would end this test
+    expectTrue(t, ok(restoreDefault(sig)))
+    #endif
+}
+
+/// The shutdown helper: the first interrupt asks to stop.
+fn stopOnce(t: *T) {
+    #if os != "windows"
+    switch shutdown() {
+        case Outcome.Ok(st) {
+            expectFalse(t, st.requested())
+            expectTrue(t, ok(raise(sigOf(signalOf(Event.Terminate)))))
+            expectTrue(t, st.wait(1000))
+            expectTrue(t, st.requested())
+        }
+        case Outcome.Err(e) { expectTrue(t, false) }
+    }
+    #endif
+}
+
+/// The software path: events are delivered by a function call, and the events come back in order.
+fn delivered(t: *T) {
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.Interrupt))
+    expectTrue(t, ok(s.add(sig)))
+    deliver(sig)
+    expectEq(t, valueOf(s.poll()) as i64, sig.n as i64)
+    expectEq(t, valueOf(s.poll()) as i64, -1)
+    s.drop()
+}
+
+/// What an event loop does: the descriptor of a subscription is readable once a signal arrived, for std's Poller.
+fn watched(t: *T) {
+    #if os == "linux" || os == "macos"
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.User1))
+    expectTrue(t, ok(s.add(sig)))
+    local p = Poller()
+    expectTrue(t, p.watch(s.fd(), false, 7))
+    expectTrue(t, ok(raise(sig)))
+    local ready = Vec<usize>()
+    expectEq(t, p.wait(&ready, 1000) as i64, 1)
+    expectEq(t, valueOf(s.poll()) as i64, sig.n as i64)
+    #endif
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "watched by an event loop", watched)
+    test(&s, "names", names)
+    test(&s, "refused numbers", refused)
+    test(&s, "timeouts", timeouts)
+    test(&s, "raised to itself", raised)
+    test(&s, "two subscriptions", twoSubscriptions)
+    test(&s, "blocked until unblocked", blocked)
+    test(&s, "sent to itself", sent)
+    test(&s, "drop restores ignore", restoresIgnore)
+    test(&s, "shutdown asks once", stopOnce)
+    test(&s, "delivered by a call", delivered)
+    return suiteRun(&s)
+}

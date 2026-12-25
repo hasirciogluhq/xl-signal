@@ -1,0 +1,5 @@
+interrupt: true
+taken: true
+kill refused: true
+stop asked: true
+requested: true

@@ -1,0 +1,13 @@
+// xl-signal: OS signals and console events under one API, for every target xlang has.
+//
+// Events have one name on every target (`Event`), and `signalOf` says what the target calls one; `signalNumber` is the escape hatch
+// for raw numbers. Receiving: `subscribe` takes signals and returns a Subscription whose events are waited for, polled, or watched
+// through `fd` by an event loop. The OS handler only sets atomics and writes to the channel; callbacks run in the thread that waits.
+// `shutdown` is the server helper. Targets with no OS get the software backend, where `deliver` is how events arrive; a custom OS
+// passes its own backend to `useBackend` (docs/backend.md).
+export { Event, Error, Sig } from "event"
+export { Outcome, Maybe } from "outcome"
+export { Backend } from "backend"
+export { Subscription, subscribe, Shutdown, shutdown } from "subscription"
+export { signalOf, signalNumber, has, deliver, raise, send, ignore, restoreDefault, block, unblock, pid } from "signals"
+export { useBackend } from "table"

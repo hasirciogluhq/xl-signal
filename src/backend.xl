@@ -1,0 +1,26 @@
+// The backend: the calls an OS must provide. Every target has one (os_linux, os_macos, os_windows, os_software; see platform.xl),
+// and a program on a custom OS supplies its own with `useBackend` (index.xl). Read docs/backend.md before writing one.
+from "event" import Event
+
+/// The calls of one OS. Numbers are the OS's own. A call returns 0 on success, -1 when the target has no such call, and otherwise
+/// the error number (errno, or the Windows error code). `pid`, `wake` and `die` run inside the OS's signal handler, so they MUST be
+/// async-signal-safe: system calls only, no allocation, no locks.
+export struct Backend {
+    number: fn(Event) -> i32                        // the number of an event; -1 when the target has none
+    classify: fn(i32) -> i32                        // 0: catchable; 1: refused (uncatchable or synchronous); 2: not a number here
+    install: fn(i32, i32, fn(i32), *void) -> i32    // (n, how, catch, prev): how 0 default, 1 ignore, 2 catch, 3 restore prev.
+                                                    // For 2 the old disposition goes to prev (32 bytes, opaque), and the OS calls
+                                                    // catch(n) on each delivery. For 3 the disposition in prev comes back.
+    block: fn(i32, i32) -> i32                      // (n, on): blocks (1) or unblocks (0) n in the calling thread
+    raise: fn(i32) -> i32                           // n to the calling thread, delivered before the call returns where the OS allows
+    send: fn(i64, i32) -> i32                       // (pid, n) to another process
+    die: fn(i32)                                    // ends the process as if n had killed it; returns only if it cannot
+    pid: fn() -> i64
+    clock: fn() -> i64                              // milliseconds, monotonic
+    open: fn() -> i64                               // a wake-up channel: a handle; 0 when none is needed; -1 when it failed
+    wake: fn(i64)                                   // makes the channel readable
+    wait: fn(i64, i64) -> i32                       // (channel, ms; under 0 waits forever): 1 readable, 0 timed out, -1 failed,
+                                                    // -2 cannot wait (no OS: nothing can arrive while this thread waits)
+    drain: fn(i64)                                  // removes what the channel holds, so that `wait` blocks again
+    close: fn(i64)
+}

@@ -1,0 +1,66 @@
+// The software backend, the one of targets without an OS. It is tested here on every host, by using it in place of the OS.
+from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
+from "../src/index" import Event, Error, Sig, Subscription, Outcome, Maybe, subscribe, signalOf, raise, useBackend, deliver
+from "../src/os_software" import osBackend
+
+fn ok<T>(r: Outcome<T, Error>) -> bool {
+    switch r {
+        case Outcome.Ok(v) { return true }
+        case Outcome.Err(e) { return false }
+    }
+}
+
+fn sigOf(r: Outcome<Sig, Error>) -> Sig {
+    switch r {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) { return Sig { n: -1000 } }
+    }
+}
+
+fn valueOf(m: Maybe<Sig>) -> i32 {
+    switch m {
+        case Maybe.Some(s) { return s.n }
+        case Maybe.None { return -1 }
+    }
+}
+
+fn subscription(t: *T) -> Subscription {
+    switch subscribe() {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) {
+            expectTrue(t, false)
+            return Subscription()
+        }
+    }
+}
+
+fn delivered(t: *T) {
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.Terminate))
+    expectTrue(t, ok(s.add(sig)))
+    deliver(sig)
+    expectEq(t, valueOf(s.poll()) as i64, 15)
+    expectEq(t, valueOf(s.poll()) as i64, -1)
+}
+
+fn noOs(t: *T) {
+    local s = subscription(t)
+    switch s.waitTimeout(-1) {
+        case Outcome.Ok(m) { expectTrue(t, false) }
+        case Outcome.Err(e) { expectTrue(t, true) }
+    }
+    switch s.waitTimeout(0) {
+        case Outcome.Ok(m) { expectEq(t, valueOf(m) as i64, -1) }
+        case Outcome.Err(e) { expectTrue(t, false) }
+    }
+    expectTrue(t, !ok(raise(sigOf(signalOf(Event.Interrupt)))))
+}
+
+@entry fn main() -> i32 {
+    if !ok(useBackend(osBackend())) { return 1 }
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "delivered by a call", delivered)
+    test(&s, "no OS to wait on", noOs)
+    return suiteRun(&s)
+}
