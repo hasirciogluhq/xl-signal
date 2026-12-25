@@ -16,7 +16,7 @@ jobs:
       run: test/run.sh
 
   # Targets without a runner (macOS, Windows arm64) must at least type-check. The freestanding ones have no OS, so only the
-  # package itself is checked there: the tests need std's testing module, which needs an OS.
+  # package itself is checked there, and with xlc: the tests and the prelude `xl check` adds need std, which needs an OS.
   typecheck:
     uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
     with:
@@ -30,5 +30,5 @@ jobs:
         done
         for target in x86_64-unknown-none thumbv7em-none-eabihf; do
           echo "$target src/index.xl"
-          xl check --target "$target" src/index.xl
+          "$XLC" src/index.xl --check --target "$target"
         done
