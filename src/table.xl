@@ -1,0 +1,275 @@
+// The table of subscriptions and the handler the OS calls. Everything a handler reads or writes is an atomic, or changes under `lock`
+// (a spin lock: it is taken for a few system calls only). A handler runs in signal context and does only atomics, the backend's
+// `pid`, `wake`, `die`, and nothing else.
+// Lost wake-ups are not possible: a handler sets the bit before it wakes the channel, and a waiter drains the channel before it looks
+// at the bits. So what the channel holds is never less than what is pending.
+from "outcome" import Outcome
+from "event" import Event, Sig, Error
+from "backend" import Backend
+from "platform" import platformBackend
+
+define MAX_SUBS = 64
+
+/// A subscription as the handler sees it. `owner` is the pid that made it, 0 while the slot is free: a forked child compares it
+/// with its own pid, so it writes nothing into the channels of its parent.
+struct Entry {
+    owner: i64
+    mask: u64           // bit n: the subscription takes n
+    pending: u64        // bit n: n arrived and nobody took it yet
+    wake: i64           // the backend's wake-up channel
+}
+
+global entries: [Entry; 64]
+global refs: [i32; 64]              // subscriptions that take each number; while above 0 the OS disposition is ours
+global saved: [u64; 256]            // the disposition of the OS before ours, 4 words per number
+global lockWord: i32
+global inflight: i64                // handlers running now; a channel is closed only while this is 0
+global escMask: u64                 // numbers that open Shutdown objects take: their second arrival ends the process
+global escSeen: [i64; 64]           // arrivals of those numbers
+global stopAsked: i32
+global shutdowns: i32
+global custom: bool
+global customBackend: Backend
+
+/// The backend in use: the one `useBackend` gave, else this target's.
+export fn bk() -> Backend {
+    if custom { return customBackend }
+    return platformBackend()
+}
+
+/// Makes `b` the backend, for a custom OS. Only before the first subscription: an error once one exists.
+export fn useBackend(b: Backend) -> Outcome<(), Error> {
+    lock()
+    local busy = false
+    for i in 0..MAX_SUBS {
+        if entries[i].owner != 0 { busy = true }
+    }
+    if !busy {
+        customBackend = b
+        custom = true
+    }
+    unlock()
+    if busy { return Outcome.Err(Error.Busy) }
+    return Outcome.Ok(())
+}
+
+fn lock() {
+    while __builtin_atomicCas(&lockWord, 0, 1, MemoryOrder.acquire) != 0 { }
+}
+
+fn unlock() {
+    __builtin_atomicStore(&lockWord, 0, MemoryOrder.release)
+}
+
+fn bit(n: i32) -> u64 {
+    return (1 as u64) << (n as u64)
+}
+
+/// Sets bit `n` of `*p` atomically.
+fn setBit(p: *u64, n: i32) {
+    local old = __builtin_atomicLoad(p, MemoryOrder.acquire)
+    while __builtin_atomicCas(p, old, old | bit(n), MemoryOrder.acqRel) != old {
+        old = __builtin_atomicLoad(p, MemoryOrder.acquire)
+    }
+}
+
+fn clearBit(p: *u64, n: i32) {
+    local old = __builtin_atomicLoad(p, MemoryOrder.acquire)
+    while __builtin_atomicCas(p, old, old & ~bit(n), MemoryOrder.acqRel) != old {
+        old = __builtin_atomicLoad(p, MemoryOrder.acquire)
+    }
+}
+
+fn savedAt(n: i32) -> *void {
+    return &saved[(n * 4) as usize] as *void
+}
+
+/// The OS handler's body, and what `deliver` calls. It records `n` for each subscription that takes it and wakes that subscription.
+/// A second arrival of a number an open Shutdown takes ends the process here, with the default action of that number.
+export fn dispatch(n: i32) {
+    if n < 0 || n > 63 { return }
+    __builtin_atomicAdd(&inflight, 1, MemoryOrder.acqRel)
+    local b = bk()
+    local me = b.pid()
+    if (__builtin_atomicLoad(&escMask, MemoryOrder.acquire) & bit(n)) != 0 {
+        if __builtin_atomicAdd(&escSeen[n as usize], 1, MemoryOrder.acqRel) == 0 {
+            __builtin_atomicStore(&stopAsked, 1, MemoryOrder.release)
+        } else {
+            b.die(n)                    // returns only where the OS cannot end the process
+        }
+    }
+    for i in 0..MAX_SUBS {
+        if (__builtin_atomicLoad(&entries[i].mask, MemoryOrder.acquire) & bit(n)) == 0 { continue }
+        if __builtin_atomicLoad(&entries[i].owner, MemoryOrder.acquire) != me { continue }
+        setBit(&entries[i].pending, n)
+        b.wake(entries[i].wake)
+    }
+    __builtin_atomicAdd(&inflight, -1, MemoryOrder.acqRel)
+}
+
+/// Takes the lowest number pending on `slot`, or -1 when none is.
+fn takeLowest(slot: usize) -> i32 {
+    while true {
+        local p = __builtin_atomicLoad(&entries[slot].pending, MemoryOrder.acquire)
+        if p == 0 { return -1 }
+        local n: i32 = 0
+        while (p & bit(n)) == 0 { n++ }
+        if __builtin_atomicCas(&entries[slot].pending, p, p & ~bit(n), MemoryOrder.acqRel) == p { return n }
+    }
+    return -1
+}
+
+/// Opens a slot with a wake-up channel for a new subscription. -1 when the table is full, -2 when the OS gives no channel.
+export fn openEntry() -> i32 {
+    lock()
+    local slot: i32 = -1
+    for i in 0..MAX_SUBS {
+        if slot < 0 && entries[i].owner == 0 { slot = i }
+    }
+    if slot < 0 {
+        unlock()
+        return -1
+    }
+    local b = bk()
+    local h = b.open()
+    if h < 0 {
+        unlock()
+        return -2
+    }
+    entries[slot].mask = 0
+    entries[slot].pending = 0
+    entries[slot].wake = h
+    __builtin_atomicStore(&entries[slot].owner, b.pid(), MemoryOrder.release)     // published last: the handler reads it first
+    unlock()
+    return slot
+}
+
+/// Lets go of the numbers of `slot` and frees it. Not from a handler.
+export fn closeEntry(slot: i32) {
+    lock()
+    local m = entries[slot].mask
+    for n in 0..64 {
+        if (m & bit(n)) != 0 { releaseNumber(n) }
+    }
+    __builtin_atomicStore(&entries[slot].mask, 0, MemoryOrder.release)
+    unlock()
+    // A handler that read the old mask may still write to the channel: wait for it, then close.
+    while __builtin_atomicLoad(&inflight, MemoryOrder.acquire) != 0 { }
+    lock()
+    bk().close(entries[slot].wake)
+    entries[slot].wake = 0
+    __builtin_atomicStore(&entries[slot].owner, 0, MemoryOrder.release)
+    unlock()
+}
+
+/// One claim on `n` less; the last one restores the disposition the OS had. Under `lock`.
+fn releaseNumber(n: i32) {
+    refs[n as usize] = refs[n as usize] - 1
+    if refs[n as usize] == 0 { bk().install(n, 3, dispatch, savedAt(n)) }
+}
+
+/// Makes `slot` take `n`: the first claim installs the handler. 0 on success, -1 when the target has no such call, else the error number.
+export fn addNumber(slot: i32, n: i32) -> i32 {
+    lock()
+    local m = entries[slot].mask
+    if (m & bit(n)) != 0 {
+        unlock()
+        return 0
+    }
+    if refs[n as usize] == 0 {
+        local r = bk().install(n, 2, dispatch, savedAt(n))
+        if r != 0 {
+            unlock()
+            return r
+        }
+    }
+    refs[n as usize] = refs[n as usize] + 1
+    __builtin_atomicStore(&entries[slot].mask, m | bit(n), MemoryOrder.release)
+    unlock()
+    return 0
+}
+
+/// Makes `slot` stop taking `n`. A number that arrived and was not taken is dropped.
+export fn removeNumber(slot: i32, n: i32) {
+    lock()
+    if (entries[slot].mask & bit(n)) != 0 {
+        __builtin_atomicStore(&entries[slot].mask, entries[slot].mask & ~bit(n), MemoryOrder.release)
+        releaseNumber(n)
+        clearBit(&entries[slot].pending, n)
+    }
+    unlock()
+}
+
+/// Ignores (how 1) or restores the default of (how 0) `n`, when no subscription takes it. -3 when one does.
+export fn setDisposition(n: i32, how: i32) -> i32 {
+    lock()
+    if refs[n as usize] > 0 {
+        unlock()
+        return -3
+    }
+    local r = bk().install(n, how, dispatch, 0 as *void)
+    unlock()
+    return r
+}
+
+/// Marks the open Shutdown numbers. The first arrival of each asks to stop, the second ends the process.
+export fn shutdownOpen(mask: u64) {
+    lock()
+    shutdowns = shutdowns + 1
+    if shutdowns == 1 {
+        __builtin_atomicStore(&stopAsked, 0, MemoryOrder.release)
+        for i in 0..64 { __builtin_atomicStore(&escSeen[i], 0, MemoryOrder.release) }
+    }
+    __builtin_atomicStore(&escMask, escMask | mask, MemoryOrder.release)
+    unlock()
+}
+
+export fn shutdownClose() {
+    lock()
+    shutdowns = shutdowns - 1
+    if shutdowns == 0 { __builtin_atomicStore(&escMask, 0, MemoryOrder.release) }
+    unlock()
+}
+
+export fn shutdownAsked() -> bool {
+    return __builtin_atomicLoad(&stopAsked, MemoryOrder.acquire) != 0
+}
+
+/// Takes the lowest pending number of `slot`, or -1 when none is.
+export fn takePending(slot: i32) -> i32 {
+    return takeLowest(slot as usize)
+}
+
+/// Whether `slot` still holds pending numbers (the channel must then be readable again for an event loop).
+export fn hasPending(slot: i32) -> bool {
+    return __builtin_atomicLoad(&entries[slot].pending, MemoryOrder.acquire) != 0
+}
+
+/// Empties the channel of `slot`, then the caller looks at the pending numbers: the order that keeps wake-ups.
+export fn drainEntry(slot: i32) {
+    bk().drain(entries[slot].wake)
+}
+
+/// Makes the channel of `slot` readable again.
+export fn rewakeEntry(slot: i32) {
+    bk().wake(entries[slot].wake)
+}
+
+export fn waitEntry(slot: i32, ms: i64) -> i32 {
+    return bk().wait(entries[slot].wake, ms)
+}
+
+/// The OS handle of the channel of `slot`: a descriptor in the low 32 bits on POSIX.
+export fn channelOf(slot: i32) -> i64 {
+    return entries[slot].wake
+}
+
+/// The number of an event on this target, -1 when it has none.
+export fn numberOf(e: Event) -> i32 {
+    return bk().number(e)
+}
+
+/// The number's class: 0 catchable, 1 refused, 2 not a number of this target.
+export fn classOf(n: i32) -> i32 {
+    return bk().classify(n)
+}

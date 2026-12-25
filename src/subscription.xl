@@ -1,0 +1,146 @@
+// Subscriptions: what a program receives. A subscription takes any number of signals and keeps what arrives for it until it is taken;
+// several subscriptions can take the same signal, and each gets every arrival. Dropping one restores the OS disposition of the
+// signal when it was the last subscription that took it.
+from "outcome" import Outcome, Maybe
+from "event" import Event, Sig, Error
+from "table" import openEntry, closeEntry, addNumber, removeNumber, takePending, hasPending, drainEntry, rewakeEntry, waitEntry
+from "table" import channelOf, numberOf, shutdownOpen, shutdownClose, shutdownAsked
+from "table" import bk
+
+/// A set of signals taken by this process, and the events that arrived for it. Drop it to stop taking them.
+export class Subscription {
+    slot: i32           // the table slot; -1 once dropped
+
+    fn init(self) {
+        self.slot = -1
+    }
+
+    fn drop(self) {
+        if self.slot >= 0 {
+            closeEntry(self.slot)
+            self.slot = -1
+        }
+    }
+
+    /// Takes `s` too. Error.Unsupported when the target has no such call, Error.Os when the OS refused.
+    fn add(self, s: Sig) -> Outcome<(), Error> {
+        local r = addNumber(self.slot, s.n)
+        if r == 0 { return Outcome.Ok(()) }
+        if r < 0 { return Outcome.Err(Error.Unsupported) }
+        return Outcome.Err(Error.Os(r))
+    }
+
+    /// Stops taking `s`; what was pending for it is dropped.
+    fn remove(self, s: Sig) {
+        removeNumber(self.slot, s.n)
+    }
+
+    /// The event that arrived first and is taken now, or None. Never blocks.
+    fn poll(self) -> Maybe<Sig> {
+        drainEntry(self.slot)
+        return self.take()
+    }
+
+    /// Takes the next pending event: the lowest number first. A channel with more pending is made readable again for an event loop.
+    fn take(self) -> Maybe<Sig> {
+        local n = takePending(self.slot)
+        if n < 0 { return Maybe.None }
+        if hasPending(self.slot) { rewakeEntry(self.slot) }
+        return Maybe.Some(Sig { n: n })
+    }
+
+    /// Waits for an event for at most `ms` milliseconds (under 0: without a limit). None when the time ran out.
+    /// Error.WouldBlock on a target without an OS, when waiting without a limit could never end.
+    fn waitTimeout(self, ms: i64) -> Outcome<Maybe<Sig>, Error> {
+        local b = bk()
+        local deadline = b.clock() + ms
+        while true {
+            local got = self.poll()
+            if got.isSome() { return Outcome.Ok(got) }
+            local left: i64 = -1
+            if ms >= 0 {
+                left = deadline - b.clock()
+                if left <= 0 { left = 0 }
+            }
+            local r = waitEntry(self.slot, left)
+            if r == 0 { return Outcome.Ok(Maybe.None) }
+            if r == -2 { return Outcome.Err(Error.WouldBlock) }
+            if r < 0 { return Outcome.Err(Error.Os(-1)) }
+        }
+        return Outcome.Ok(Maybe.None)
+    }
+
+    /// Waits until an event arrives and takes it.
+    fn wait(self) -> Outcome<Sig, Error> {
+        while true {
+            local got = self.waitTimeout(-1)?
+            switch got {
+                case Maybe.Some(s) { return Outcome.Ok(s) }
+                default { }
+            }
+        }
+        return Outcome.Err(Error.WouldBlock)
+    }
+
+    /// The descriptor an event loop watches: readable while an event waits to be taken (`poll` or `wait` takes it). -1 where there is
+    /// no descriptor (Windows, and targets without an OS), and then `waitTimeout` is the way to wait.
+    fn fd(self) -> i32 {
+        #if os == "windows"
+        return -1
+        #else
+        return (channelOf(self.slot) & 0xffffffff) as i32
+        #endif
+    }
+}
+
+/// A subscription that takes nothing yet: `add` the signals to it. Error.Full after 64 subscriptions; Error.Unsupported where no
+/// channel can be made.
+export fn subscribe() -> Outcome<Subscription, Error> {
+    local slot = openEntry()
+    if slot == -1 { return Outcome.Err(Error.Full) }
+    if slot < 0 { return Outcome.Err(Error.Unsupported) }
+    local s = Subscription()
+    s.slot = slot
+    return Outcome.Ok(s)
+}
+
+/// The helper for servers. The first interrupt or terminate asks to stop (`requested`, `wait`); a second one ends the process at once,
+/// with the default action of the signal, so the exit status is the one of an unhandled signal (128 + n in a shell). On Windows the
+/// console events Close, Logoff and Shutdown end the process when the handler returns, whatever this does.
+export class Shutdown {
+    sub: Subscription
+    mask: u64           // the numbers it takes; 0 until it is open
+
+    fn drop(self) {
+        if self.mask != 0 { shutdownClose() }
+        self.mask = 0
+    }
+
+    /// Whether a stop was asked for.
+    fn requested(self) -> bool {
+        return shutdownAsked()
+    }
+
+    /// Waits for at most `ms` milliseconds (under 0: without a limit) until a stop is asked for. True when one was.
+    fn wait(self, ms: i64) -> bool {
+        if shutdownAsked() { return true }
+        self.sub.waitTimeout(ms)
+        return shutdownAsked()
+    }
+}
+
+/// Opens the Shutdown helper, which takes Interrupt and Terminate, and Break, Close, Logoff and Shutdown where the target has them.
+export fn shutdown() -> Outcome<Shutdown, Error> {
+    local sub = subscribe()?
+    local mask: u64 = 0
+    local names = [Event.Interrupt, Event.Terminate, Event.Break, Event.Close, Event.Logoff, Event.Shutdown]
+    for e in names {
+        local n = numberOf(*e)
+        if n >= 0 {
+            sub.add(Sig { n: n })?
+            mask = mask | (1 as u64) << (n as u64)
+        }
+    }
+    shutdownOpen(mask)
+    return Outcome.Ok(Shutdown { sub: sub, mask: mask })
+}

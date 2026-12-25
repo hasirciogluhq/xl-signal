@@ -1,0 +1,76 @@
+// The calls on signal numbers: the checked ways to get one, and what a process does with them (raise, send, ignore, block).
+from "outcome" import Outcome
+from "event" import Event, Sig, Error
+from "table" import bk, numberOf, classOf, dispatch, setDisposition
+
+/// The signal of a portable event, or Error.Unsupported when this target has no such event.
+export fn signalOf(e: Event) -> Outcome<Sig, Error> {
+    local n = numberOf(e)
+    if n < 0 { return Outcome.Err(Error.Unsupported) }
+    return Outcome.Ok(Sig { n: n })
+}
+
+/// The signal with number `n` (the escape hatch). Error.Reserved for KILL, STOP and the synchronous faults; Error.Invalid for a number
+/// that is not one of this target.
+export fn signalNumber(n: i32) -> Outcome<Sig, Error> {
+    switch classOf(n) {
+        case 0 { return Outcome.Ok(Sig { n: n }) }
+        case 1 { return Outcome.Err(Error.Reserved) }
+        default { return Outcome.Err(Error.Invalid) }
+    }
+}
+
+/// Whether this target has the event at all.
+export fn has(e: Event) -> bool {
+    return numberOf(e) >= 0
+}
+
+/// Delivers `s` to this process as the OS would: the subscriptions that take it see it. The software backend has no OS to do it,
+/// so it is how events arrive there; with an OS it is a way to test the handling without sending a signal.
+export fn deliver(s: Sig) {
+    dispatch(s.n)
+}
+
+fn sysResult(r: i32) -> Outcome<(), Error> {
+    if r == 0 { return Outcome.Ok(()) }
+    if r < 0 { return Outcome.Err(Error.Unsupported) }
+    return Outcome.Err(Error.Os(r))
+}
+
+/// Raises `s` in the calling thread: the subscriptions see it before the call returns, where the OS allows.
+export fn raise(s: Sig) -> Outcome<(), Error> {
+    return sysResult(bk().raise(s.n))
+}
+
+/// Sends `s` to the process `pid`. Its own handling decides what happens; the sender needs the right to signal it.
+export fn send(pid: i64, s: Sig) -> Outcome<(), Error> {
+    return sysResult(bk().send(pid, s.n))
+}
+
+/// Ignores `s` process-wide. Error.Busy while a subscription takes it.
+export fn ignore(s: Sig) -> Outcome<(), Error> {
+    local r = setDisposition(s.n, 1)
+    if r == -3 { return Outcome.Err(Error.Busy) }
+    return sysResult(r)
+}
+
+/// Restores the default action of `s`. Error.Busy while a subscription takes it.
+export fn restoreDefault(s: Sig) -> Outcome<(), Error> {
+    local r = setDisposition(s.n, 0)
+    if r == -3 { return Outcome.Err(Error.Busy) }
+    return sysResult(r)
+}
+
+/// Blocks `s` in the calling thread: it stays pending until `unblock`. Not on Windows, where threads have no signal mask.
+export fn block(s: Sig) -> Outcome<(), Error> {
+    return sysResult(bk().block(s.n, 1))
+}
+
+export fn unblock(s: Sig) -> Outcome<(), Error> {
+    return sysResult(bk().block(s.n, 0))
+}
+
+/// The id of this process.
+export fn pid() -> i64 {
+    return bk().pid()
+}

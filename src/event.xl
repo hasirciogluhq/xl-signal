@@ -1,0 +1,44 @@
+// The public types: the portable events, a checked signal number, and the errors. Nothing here touches the OS.
+
+/// An event under one name on every target. Which of them a target has, and its number there, is `has` and `raw` in
+/// index.xl. The numbers are in each os_*.xl file, with the man page or the header they come from.
+export enum Event {
+    Interrupt       // ctrl-C: SIGINT; Windows CTRL_C_EVENT
+    Quit            // ctrl-\: SIGQUIT
+    Terminate       // the polite request to stop: SIGTERM. Windows has none
+    Hangup          // the terminal went away, or a daemon should reload its configuration: SIGHUP
+    User1           // SIGUSR1, for the program's own use
+    User2           // SIGUSR2
+    WindowResize    // SIGWINCH: the terminal changed its size
+    Child           // SIGCHLD: a child ended or stopped
+    Continue        // SIGCONT: a stopped process was continued
+    Suspend         // SIGTSTP: ctrl-Z, the request to stop from the terminal (SIGSTOP cannot be caught)
+    Alarm           // SIGALRM
+    Break           // Windows CTRL_BREAK_EVENT only
+    Close           // Windows CTRL_CLOSE_EVENT: the console window was closed
+    Logoff          // Windows CTRL_LOGOFF_EVENT
+    Shutdown        // Windows CTRL_SHUTDOWN_EVENT
+}
+
+/// A signal number of the target, already checked. Only `event` and `raw` make one.
+export struct Sig {
+    n: i32
+}
+
+impl Sig {
+    /// The number the OS uses.
+    fn number(self) -> i32 {
+        return self.n
+    }
+}
+
+/// What a call refuses or cannot do. `Os` carries the error number of the OS (errno, or the Windows error code).
+export enum Error {
+    Unsupported     // the target has no such event or no such call
+    Reserved        // uncatchable (KILL, STOP) or a synchronous fault (SEGV, FPE, ...): never delivered to a program
+    Invalid         // not a number of this target
+    Busy            // ignore or restoreDefault while a subscription holds the signal
+    Full            // more subscriptions than the table has slots (64)
+    WouldBlock      // a wait without a timeout on a target without an OS, where nothing can arrive
+    Os(i32)
+}

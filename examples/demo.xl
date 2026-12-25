@@ -1,0 +1,34 @@
+// The examples of README.md; test/demo.out holds what this prints. `deliver` stands in for the OS, so the output is the same on
+// every target, Windows included.
+from "std" import println
+from "../src/index" import Event, Error, Outcome, signalOf, signalNumber, subscribe, has, deliver, shutdown
+
+fn run() -> Outcome<(), Error> {
+    println("interrupt: {}", has(Event.Interrupt))
+
+    local sig = signalOf(Event.Interrupt)?
+    local s = subscribe()?
+    s.add(sig)?
+    deliver(sig)
+    local got = s.wait()?
+    println("taken: {}", got.number() == sig.number())
+
+    local refused = signalNumber(9)
+    println("kill refused: {}", refused.isErr())
+
+    local stop = shutdown()?
+    deliver(sig)
+    println("stop asked: {}", stop.wait(1000))
+    println("requested: {}", stop.requested())
+    return Outcome.Ok(())
+}
+
+@entry fn main() -> i32 {
+    switch run() {
+        case Outcome.Ok(v) { return 0 }
+        case Outcome.Err(e) {
+            println("failed")
+            return 1
+        }
+    }
+}

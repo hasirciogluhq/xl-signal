@@ -1,0 +1,166 @@
+// macOS on x86-64 and arm64: libSystem, the documented interface (https://developer.apple.com/documentation/kernel/sigaction).
+// The public struct sigaction is a handler word, then sa_mask (a 32-bit set) and sa_flags; libSystem's own trampoline is kept
+// out of it. Numbers and constants: <sys/signal.h>, <sys/fcntl.h>, <sys/poll.h> of the XNU sources (apple-oss-distributions/xnu).
+// fcntl is variadic, so on arm64 a fixed declaration would pass its argument wrongly: it goes through the raw system call, as in
+// std/sys/macos.xl (fcntl is 92 there too).
+from "event" import Event
+from "backend" import Backend
+
+@library("System") declare fn sigaction(sig: i32, act: *void, old: *void) -> i32
+@library("System") declare fn sigprocmask(how: i32, set: *void, old: *void) -> i32
+@library("System") declare fn raise(sig: i32) -> i32
+@library("System") declare fn kill(pid: i32, sig: i32) -> i32
+@library("System") declare fn getpid() -> i32
+@library("System") declare fn pipe(fds: *void) -> i32
+@library("System") declare fn read(fd: i32, buf: *void, n: usize) -> isize
+@library("System") declare fn write(fd: i32, buf: *void, n: usize) -> isize
+@library("System") declare fn close(fd: i32) -> i32
+@library("System") declare fn poll(fds: *void, n: u32, ms: i32) -> i32
+@library("System") declare fn clock_gettime(clock: i32, ts: *void) -> i32
+@library("System") declare fn __error() -> *i32
+
+define SYS_FCNTL = 92
+define F_SETFD = 2
+define F_SETFL = 4
+define FD_CLOEXEC = 1
+define O_NONBLOCK = 0x0004
+define SA_RESTART = 0x0002
+define SIG_IGN = 1
+define SIG_BLOCK = 1
+define SIG_UNBLOCK = 2
+define POLLIN = 1
+define CLOCK_MONOTONIC = 6
+define EINTR = 4
+
+/// Where the OS enters a catch: the function `install` was given. Set before the handler is installed.
+global catchFn: fn(i32)
+
+/// The handler of libSystem: keeps errno of the interrupted code, as the handler's own calls (write) set it.
+fn osCatch(n: i32) {
+    local e = __error()
+    local saved = *e
+    catchFn(n)
+    *e = saved
+}
+
+fn opInstall(n: i32, how: i32, handler: fn(i32), prev: *void) -> i32 {
+    local act: [u64; 2] = [0, 0]
+    local old: usize = 0
+    if how == 1 { act[0] = SIG_IGN }
+    if how == 2 {
+        catchFn = handler
+        act[0] = osCatch as usize as u64
+        act[1] = (SA_RESTART as u64) << 32         // sa_mask is empty; the flags are the high half of the second word
+        old = prev as usize
+    }
+    if how == 3 {
+        local src = prev as *u64
+        act[0] = src[0]
+        act[1] = src[1]
+    }
+    if sigaction(n, &act[0] as *void, old as *void) < 0 { return *__error() }
+    return 0
+}
+
+fn opBlock(n: i32, on: i32) -> i32 {
+    local set: [u32; 1] = [(1 as u32) << ((n - 1) as u32)]
+    if sigprocmask(on == 1 ? SIG_BLOCK : SIG_UNBLOCK, &set[0] as *void, 0 as *void) < 0 { return *__error() }
+    return 0
+}
+
+fn opRaise(n: i32) -> i32 {
+    if raise(n) < 0 { return *__error() }
+    return 0
+}
+
+fn opSend(pid: i64, n: i32) -> i32 {
+    if kill(pid as i32, n) < 0 { return *__error() }
+    return 0
+}
+
+/// The default action, then the signal: the handler returns, and the kernel ends the process with it.
+fn opDie(n: i32) {
+    opInstall(n, 0, osCatch, 0 as *void)
+    raise(n)
+}
+
+fn opPid() -> i64 {
+    return getpid() as i64
+}
+
+fn opClock() -> i64 {
+    local ts: [i64; 2] = [0, 0]
+    clock_gettime(CLOCK_MONOTONIC, &ts[0] as *void)
+    return ts[0] * 1000 + ts[1] / 1000000
+}
+
+/// Two pipe ends, both non-blocking and close-on-exec. Handle: the read end in the low 32 bits, the write end in the high ones.
+fn opOpen() -> i64 {
+    local fds: [i32; 2] = [0, 0]
+    if pipe(&fds[0] as *void) < 0 { return -1 }
+    for i in 0..2 {
+        if syscall(SYS_FCNTL, fds[i], F_SETFL, O_NONBLOCK) < 0 { return -1 }
+        if syscall(SYS_FCNTL, fds[i], F_SETFD, FD_CLOEXEC) < 0 { return -1 }
+    }
+    return ((fds[1] as i64) << 32) | (fds[0] as i64)
+}
+
+fn opWake(h: i64) {
+    local b: [u8; 1] = [1]
+    write((h >> 32) as i32, &b[0] as *void, 1)
+}
+
+fn opWait(h: i64, ms: i64) -> i32 {
+    // struct pollfd { int fd; short events; short revents }: the events are the high half of the word.
+    local pfd: [u64; 1] = [((h & 0xffffffff) as u64) | ((POLLIN as u64) << 32)]
+    local r = poll(&pfd[0] as *void, 1, ms < 0 ? -1 : ms as i32)
+    if r > 0 { return 1 }
+    if r == 0 { return 0 }
+    if *__error() == EINTR { return 1 }
+    return -1
+}
+
+fn opDrain(h: i64) {
+    local buf: [u8; 64] = [0; 64]
+    while read((h & 0xffffffff) as i32, &buf[0] as *void, 64) > 0 { }
+}
+
+fn opClose(h: i64) {
+    close((h & 0xffffffff) as i32)
+    close((h >> 32) as i32)
+}
+
+/// The numbers of the events, from <sys/signal.h> (the same on x86-64 and arm64).
+fn opNumber(e: Event) -> i32 {
+    switch e {
+        case Event.Interrupt { return 2 }
+        case Event.Quit { return 3 }
+        case Event.Terminate { return 15 }
+        case Event.Hangup { return 1 }
+        case Event.User1 { return 30 }
+        case Event.User2 { return 31 }
+        case Event.WindowResize { return 28 }
+        case Event.Child { return 20 }
+        case Event.Continue { return 19 }
+        case Event.Suspend { return 18 }
+        case Event.Alarm { return 14 }
+        default { return -1 }
+    }
+}
+
+/// Refused: ILL 4, TRAP 5, FPE 8, BUS 10, SEGV 11, SYS 12 (synchronous faults), KILL 9 and STOP 17 (uncatchable).
+fn opClassify(n: i32) -> i32 {
+    if n < 1 || n > 31 { return 2 }
+    switch n {
+        case 4, 5, 8, 9, 10, 11, 12, 17 { return 1 }
+        default { return 0 }
+    }
+}
+
+/// The OS backend of macOS.
+export fn osBackend() -> Backend {
+    return Backend {
+        number: opNumber, classify: opClassify, install: opInstall, block: opBlock, raise: opRaise, send: opSend,
+        die: opDie, pid: opPid, clock: opClock, open: opOpen, wake: opWake, wait: opWait, drain: opDrain, close: opClose,
+    }
+}

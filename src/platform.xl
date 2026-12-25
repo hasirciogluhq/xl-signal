@@ -1,0 +1,17 @@
+// The backend of this target: the file of its OS, or the software backend where there is no OS (see os_software.xl). A program
+// on a custom OS passes its own to `useBackend` instead.
+from "backend" import Backend
+
+#if os == "linux" && (arch == "x86_64" || arch == "aarch64")
+from "os_linux" import osBackend
+#elif os == "macos" && (arch == "x86_64" || arch == "aarch64")
+from "os_macos" import osBackend
+#elif os == "windows"
+from "os_windows" import osBackend
+#else
+from "os_software" import osBackend
+#endif
+
+export fn platformBackend() -> Backend {
+    return osBackend()
+}

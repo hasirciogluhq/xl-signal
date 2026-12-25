@@ -1,0 +1,226 @@
+// Linux on x86-64 and arm64: raw system calls, with the numbers of std/sys (xlang-docs/std/syscalls/linux-x86_64.md and
+// linux-arm64.md; https://man7.org/linux/man-pages/man2/rt_sigaction.2.html). The kernel's struct sigaction is four words here:
+// handler, flags, restorer, mask. x86-64 needs SA_RESTORER, so the kernel returns through a page this file maps and fills with
+// `mov rax, 15; syscall` (rt_sigreturn); arm64 returns through the vDSO and takes none.
+// https://man7.org/linux/man-pages/man2/sigreturn.2.html
+from "event" import Event
+from "backend" import Backend
+
+#if arch == "x86_64"
+define SYS_READ = 0
+define SYS_WRITE = 1
+define SYS_CLOSE = 3
+define SYS_MMAP = 9
+define SYS_MPROTECT = 10
+define SYS_MUNMAP = 11
+define SYS_RT_SIGACTION = 13
+define SYS_RT_SIGPROCMASK = 14
+define SYS_KILL = 62
+define SYS_GETPID = 39
+define SYS_GETTID = 186
+define SYS_TGKILL = 234
+define SYS_PPOLL = 271
+define SYS_PIPE2 = 293
+define SYS_CLOCK_GETTIME = 228
+define USE_RESTORER = 1
+#elif arch == "aarch64"
+define SYS_READ = 63
+define SYS_WRITE = 64
+define SYS_CLOSE = 57
+define SYS_MMAP = 222
+define SYS_MPROTECT = 226
+define SYS_MUNMAP = 215
+define SYS_RT_SIGACTION = 134
+define SYS_RT_SIGPROCMASK = 135
+define SYS_KILL = 129
+define SYS_GETPID = 172
+define SYS_GETTID = 178
+define SYS_TGKILL = 131
+define SYS_PPOLL = 73
+define SYS_PIPE2 = 59
+define SYS_CLOCK_GETTIME = 113
+define USE_RESTORER = 0
+#endif
+
+define SA_RESTART = 0x10000000          // a call a signal interrupts is restarted, where the call allows it
+define SA_RESTORER = 0x04000000         // the struct carries a return trampoline
+define SIG_IGN = 1
+define SIG_BLOCK = 0
+define SIG_UNBLOCK = 1
+define O_NONBLOCK = 0x800               // 04000 octal on x86-64 and arm64
+define O_CLOEXEC = 0x80000              // 02000000 octal: a pipe does not reach an exec
+define POLLIN = 1
+define CLOCK_MONOTONIC = 1
+define EINTR = 4
+define ENOMEM = 12
+define PROT_READ_WRITE = 3
+define PROT_READ_EXEC = 5
+define MAP_PRIVATE_ANON = 0x22
+
+/// Where the kernel enters a catch: it hands the number to the function `install` was given.
+global catchFn: fn(i32)
+/// The page of the return trampoline on x86-64 (0 until made).
+global trampoline: usize
+
+fn osCatch(n: i32) {
+    catchFn(n)
+}
+
+/// Maps the trampoline once: `mov rax, 15` (SYS_rt_sigreturn), `syscall`. The page is never writable and executable at the same
+/// time. 0 when the system refuses it.
+fn restorer() -> u64 {
+    if trampoline != 0 { return trampoline as u64 }
+    local p = syscall(SYS_MMAP, 0, 4096, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    if p < 0 { return 0 }
+    local code = p as *u8
+    code[0] = 0x48
+    code[1] = 0xc7
+    code[2] = 0xc0
+    code[3] = 0x0f
+    code[4] = 0
+    code[5] = 0
+    code[6] = 0
+    code[7] = 0x0f
+    code[8] = 0x05
+    if syscall(SYS_MPROTECT, p, 4096, PROT_READ_EXEC) < 0 {
+        syscall(SYS_MUNMAP, p, 4096)
+        return 0
+    }
+    trampoline = p as usize
+    return p as u64
+}
+
+fn opInstall(n: i32, how: i32, handler: fn(i32), prev: *void) -> i32 {
+    local act: [u64; 4] = [0, 0, 0, 0]
+    local old: usize = 0
+    if how == 1 { act[0] = SIG_IGN }
+    if how == 2 {
+        catchFn = handler
+        act[0] = osCatch as usize as u64
+        act[1] = SA_RESTART
+        old = prev as usize
+        if USE_RESTORER == 1 {
+            local t = restorer()
+            if t == 0 { return ENOMEM }
+            act[1] = act[1] | SA_RESTORER
+            act[2] = t
+        }
+    }
+    if how == 3 {
+        local src = prev as *u64
+        for i in 0..4 { act[i] = src[i] }
+    }
+    local r = syscall(SYS_RT_SIGACTION, n, &act[0], old, 8)
+    if r < 0 { return (0 - r) as i32 }
+    return 0
+}
+
+fn opBlock(n: i32, on: i32) -> i32 {
+    local set: [u64; 1] = [(1 as u64) << ((n - 1) as u64)]
+    local r = syscall(SYS_RT_SIGPROCMASK, on == 1 ? SIG_BLOCK : SIG_UNBLOCK, &set[0], 0, 8)
+    if r < 0 { return (0 - r) as i32 }
+    return 0
+}
+
+/// rt_sigprocmask does not touch the errno of libc, and tgkill names the calling thread, so the signal reaches it at once.
+fn opRaise(n: i32) -> i32 {
+    local r = syscall(SYS_TGKILL, syscall(SYS_GETPID), syscall(SYS_GETTID), n)
+    if r < 0 { return (0 - r) as i32 }
+    return 0
+}
+
+fn opSend(pid: i64, n: i32) -> i32 {
+    local r = syscall(SYS_KILL, pid, n)
+    if r < 0 { return (0 - r) as i32 }
+    return 0
+}
+
+/// The default action, then the signal: the handler returns, and the kernel ends the process with it.
+fn opDie(n: i32) {
+    opInstall(n, 0, osCatch, 0 as *void)
+    opRaise(n)
+}
+
+fn opPid() -> i64 {
+    return syscall(SYS_GETPID)
+}
+
+fn opClock() -> i64 {
+    local ts: [i64; 2] = [0, 0]
+    syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts[0])
+    return ts[0] * 1000 + ts[1] / 1000000
+}
+
+/// A pipe both ways non-blocking and close-on-exec: the handler writes to it and must never block. Handle: the read end in the low
+/// 32 bits, the write end in the high 32 bits.
+fn opOpen() -> i64 {
+    local fds: [i32; 2] = [0, 0]
+    if syscall(SYS_PIPE2, &fds[0], O_NONBLOCK | O_CLOEXEC) < 0 { return -1 }
+    return ((fds[1] as i64) << 32) | (fds[0] as i64)
+}
+
+fn opWake(h: i64) {
+    local b: [u8; 1] = [1]
+    syscall(SYS_WRITE, h >> 32, &b[0], 1)
+}
+
+fn opWait(h: i64, ms: i64) -> i32 {
+    // struct pollfd { int fd; short events; short revents }: the events are the high half of the word.
+    local pfd: [u64; 1] = [((h & 0xffffffff) as u64) | ((POLLIN as u64) << 32)]
+    local r: i64 = 0
+    if ms < 0 {
+        r = syscall(SYS_PPOLL, &pfd[0], 1, 0, 0, 8)
+    } else {
+        local ts: [i64; 2] = [ms / 1000, (ms % 1000) * 1000000]
+        r = syscall(SYS_PPOLL, &pfd[0], 1, &ts[0], 0, 8)
+    }
+    if r > 0 { return 1 }
+    if r == 0 { return 0 }
+    if r == 0 - EINTR { return 1 }      // a signal came: the caller looks again
+    return -1
+}
+
+fn opDrain(h: i64) {
+    local buf: [u8; 64] = [0; 64]
+    while syscall(SYS_READ, h & 0xffffffff, &buf[0], 64) > 0 { }
+}
+
+fn opClose(h: i64) {
+    syscall(SYS_CLOSE, h & 0xffffffff)
+    syscall(SYS_CLOSE, h >> 32)
+}
+
+/// The numbers of the events, from the Linux headers (signal(7)); the same on x86-64 and arm64.
+fn opNumber(e: Event) -> i32 {
+    switch e {
+        case Event.Interrupt { return 2 }
+        case Event.Quit { return 3 }
+        case Event.Terminate { return 15 }
+        case Event.Hangup { return 1 }
+        case Event.User1 { return 10 }
+        case Event.User2 { return 12 }
+        case Event.WindowResize { return 28 }
+        case Event.Child { return 17 }
+        case Event.Continue { return 18 }
+        case Event.Suspend { return 20 }
+        case Event.Alarm { return 14 }
+        default { return -1 }
+    }
+}
+
+/// Refused: KILL 9, STOP 19 (uncatchable); ILL 4, TRAP 5, BUS 7, FPE 8, SEGV 11, SYS 31 (synchronous faults; SYS is a bad call).
+fn opClassify(n: i32) -> i32 {
+    if n < 1 || n > 63 { return 2 }
+    switch n {
+        case 4, 5, 7, 8, 9, 11, 19, 31 { return 1 }
+        default { return 0 }
+    }
+}
+
+/// The OS backend of Linux on x86-64 and arm64.
+export fn osBackend() -> Backend {
+    return Backend {
+        number: opNumber, classify: opClassify, install: opInstall, block: opBlock, raise: opRaise, send: opSend,
+        die: opDie, pid: opPid, clock: opClock, open: opOpen, wake: opWake, wait: opWait, drain: opDrain, close: opClose,
+    }
+}

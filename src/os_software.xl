@@ -1,0 +1,80 @@
+// The software backend, for targets without an OS (freestanding, bare metal). Nothing is installed and nothing arrives by itself: the
+// program delivers an event with `deliver` (index.xl), a function call, and waits never block, because nothing could end the wait.
+// The numbers are Linux's, so a portable program keeps the usual numbers for its events. A custom OS supplies its own backend
+// instead (backend.xl).
+from "event" import Event
+from "backend" import Backend
+
+fn opNumber(e: Event) -> i32 {
+    switch e {
+        case Event.Interrupt { return 2 }
+        case Event.Quit { return 3 }
+        case Event.Terminate { return 15 }
+        case Event.Hangup { return 1 }
+        case Event.User1 { return 10 }
+        case Event.User2 { return 12 }
+        case Event.WindowResize { return 28 }
+        case Event.Child { return 17 }
+        case Event.Continue { return 18 }
+        case Event.Suspend { return 20 }
+        case Event.Alarm { return 14 }
+        default { return -1 }
+    }
+}
+
+fn opClassify(n: i32) -> i32 {
+    if n < 1 || n > 63 { return 2 }
+    switch n {
+        case 4, 5, 7, 8, 9, 11, 19, 31 { return 1 }
+        default { return 0 }
+    }
+}
+
+fn opInstall(n: i32, how: i32, handler: fn(i32), prev: *void) -> i32 {
+    return 0
+}
+
+fn opNo2(n: i32, on: i32) -> i32 {
+    return -1
+}
+
+fn opNo1(n: i32) -> i32 {
+    return -1
+}
+
+fn opSend(pid: i64, n: i32) -> i32 {
+    return -1
+}
+
+fn opDie(n: i32) { }
+
+fn opPid() -> i64 {
+    return 1
+}
+
+fn opClock() -> i64 {
+    return 0
+}
+
+fn opOpen() -> i64 {
+    return 0
+}
+
+fn opWake(h: i64) { }
+
+fn opWait(h: i64, ms: i64) -> i32 {
+    if ms < 0 { return -2 }
+    return 0
+}
+
+fn opDrain(h: i64) { }
+
+fn opClose(h: i64) { }
+
+/// The software backend: every call answers for a process with no OS behind it.
+export fn osBackend() -> Backend {
+    return Backend {
+        number: opNumber, classify: opClassify, install: opInstall, block: opNo2, raise: opNo1, send: opSend,
+        die: opDie, pid: opPid, clock: opClock, open: opOpen, wake: opWake, wait: opWait, drain: opDrain, close: opClose,
+    }
+}

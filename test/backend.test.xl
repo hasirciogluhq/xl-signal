@@ -1,0 +1,185 @@
+// A fake backend, the interface a custom OS implements (docs/backend.md). It runs the whole subscription path with no OS at all.
+from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "../src/index" import Backend, Event, Error, Sig, Subscription, Outcome, Maybe, subscribe, signalOf, signalNumber
+from "../src/index" import raise, useBackend, deliver, pid
+
+// The state of the fake OS: its dispositions (0 default, 1 ignore, 2 catch), the handler it calls, a clock, one channel.
+global dispositions: [i32; 64]
+global handler: fn(i32)
+global readable: i32
+global clockNow: i64
+global died: i32
+
+fn fakeNumber(e: Event) -> i32 {
+    switch e {
+        case Event.Interrupt { return 2 }
+        case Event.User1 { return 10 }
+        case Event.User2 { return 12 }
+        default { return -1 }
+    }
+}
+
+fn fakeClassify(n: i32) -> i32 {
+    if n < 1 || n > 63 { return 2 }
+    if n == 9 { return 1 }
+    return 0
+}
+
+fn fakeInstall(n: i32, how: i32, onSignal: fn(i32), prev: *void) -> i32 {
+    if how == 2 {
+        (prev as *i32)[0] = dispositions[n as usize]
+        handler = onSignal
+        dispositions[n as usize] = 2
+    } else if how == 3 {
+        dispositions[n as usize] = (prev as *i32)[0]
+    } else {
+        dispositions[n as usize] = how
+    }
+    return 0
+}
+
+fn fakeNoBlock(n: i32, on: i32) -> i32 {
+    return -1
+}
+
+/// The OS delivers a caught number at once, to the calling thread.
+fn fakeRaise(n: i32) -> i32 {
+    if dispositions[n as usize] == 2 { handler(n) }
+    return 0
+}
+
+fn fakeSend(p: i64, n: i32) -> i32 {
+    return -1
+}
+
+fn fakeDie(n: i32) {
+    died = n
+}
+
+fn fakePid() -> i64 {
+    return 42
+}
+
+fn fakeClock() -> i64 {
+    return clockNow
+}
+
+fn fakeOpen() -> i64 {
+    return 7
+}
+
+fn fakeWake(h: i64) {
+    readable = 1
+}
+
+/// Nothing arrives while a fake thread waits: a bounded wait moves the clock on and times out.
+fn fakeWait(h: i64, ms: i64) -> i32 {
+    if readable == 1 { return 1 }
+    if ms < 0 { return -2 }
+    clockNow = clockNow + ms
+    return 0
+}
+
+fn fakeDrain(h: i64) {
+    readable = 0
+}
+
+fn fakeClose(h: i64) { }
+
+fn fakeBackend() -> Backend {
+    return Backend {
+        number: fakeNumber, classify: fakeClassify, install: fakeInstall, block: fakeNoBlock, raise: fakeRaise,
+        send: fakeSend, die: fakeDie, pid: fakePid, clock: fakeClock, open: fakeOpen, wake: fakeWake, wait: fakeWait,
+        drain: fakeDrain, close: fakeClose,
+    }
+}
+
+fn ok<T>(r: Outcome<T, Error>) -> bool {
+    switch r {
+        case Outcome.Ok(v) { return true }
+        case Outcome.Err(e) { return false }
+    }
+}
+
+fn isErr<T>(r: Outcome<T, Error>) -> bool {
+    return !ok(r)
+}
+
+fn sigOf(r: Outcome<Sig, Error>) -> Sig {
+    switch r {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) { return Sig { n: -1000 } }
+    }
+}
+
+fn valueOf(m: Maybe<Sig>) -> i32 {
+    switch m {
+        case Maybe.Some(s) { return s.n }
+        case Maybe.None { return -1 }
+    }
+}
+
+fn subscription(t: *T) -> Subscription {
+    switch subscribe() {
+        case Outcome.Ok(s) { return s }
+        case Outcome.Err(e) {
+            expectTrue(t, false)
+            return Subscription()
+        }
+    }
+}
+
+fn fullPath(t: *T) {
+    expectTrue(t, ok(useBackend(fakeBackend())))
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.Interrupt))
+    expectTrue(t, ok(s.add(sig)))
+    expectEq(t, dispositions[2] as i64, 2)
+    expectTrue(t, ok(raise(sig)))
+    expectEq(t, readable as i64, 1)
+    expectEq(t, valueOf(s.poll()) as i64, 2)
+    expectEq(t, valueOf(s.poll()) as i64, -1)
+    switch s.waitTimeout(50) {
+        case Outcome.Ok(m) { expectEq(t, valueOf(m) as i64, -1) }
+        case Outcome.Err(e) { expectTrue(t, false) }
+    }
+    expectEq(t, clockNow, 50)
+}
+
+fn restoresDisposition(t: *T) {
+    local s = subscription(t)
+    expectTrue(t, ok(s.add(sigOf(signalOf(Event.User1)))))
+    expectEq(t, dispositions[10] as i64, 2)
+    s.drop()
+    expectEq(t, dispositions[10] as i64, 0)
+}
+
+fn refusals(t: *T) {
+    expectTrue(t, isErr(signalNumber(9)))
+    expectTrue(t, ok(signalNumber(3)))
+    expectTrue(t, isErr(signalOf(Event.Break)))
+    local s = subscription(t)
+    switch s.waitTimeout(-1) {
+        case Outcome.Ok(m) { expectFalse(t, true) }
+        case Outcome.Err(e) { expectTrue(t, true) }
+    }
+}
+
+fn deliveredByCall(t: *T) {
+    local s = subscription(t)
+    local sig = sigOf(signalOf(Event.User2))
+    expectTrue(t, ok(s.add(sig)))
+    deliver(sig)
+    expectEq(t, valueOf(s.poll()) as i64, 12)
+    expectEq(t, pid(), 42)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "subscription path on a fake OS", fullPath)
+    test(&s, "dropping restores the old disposition", restoresDisposition)
+    test(&s, "refusals and the wait without an OS", refusals)
+    test(&s, "delivery by a call", deliveredByCall)
+    return suiteRun(&s)
+}
