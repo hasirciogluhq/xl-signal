@@ -11,6 +11,8 @@ define SYS_READ = 0
 define SYS_WRITE = 1
 define SYS_CLOSE = 3
 define SYS_MMAP = 9
+define SYS_MPROTECT = 10
+define SYS_MUNMAP = 11
 define SYS_RT_SIGACTION = 13
 define SYS_RT_SIGPROCMASK = 14
 define SYS_KILL = 62
@@ -26,6 +28,8 @@ define SYS_READ = 63
 define SYS_WRITE = 64
 define SYS_CLOSE = 57
 define SYS_MMAP = 222
+define SYS_MPROTECT = 226
+define SYS_MUNMAP = 215
 define SYS_RT_SIGACTION = 134
 define SYS_RT_SIGPROCMASK = 135
 define SYS_KILL = 129
@@ -49,7 +53,8 @@ define POLLIN = 1
 define CLOCK_MONOTONIC = 1
 define EINTR = 4
 define ENOMEM = 12
-define PROT_RWX = 7
+define PROT_READ_WRITE = 3
+define PROT_READ_EXEC = 5
 define MAP_PRIVATE_ANON = 0x22
 
 /// Where the kernel enters a catch: it hands the number to the function `install` was given.
@@ -61,10 +66,11 @@ fn osCatch(n: i32) {
     catchFn(n)
 }
 
-/// Maps the trampoline once: `mov rax, 15` (SYS_rt_sigreturn), `syscall`. 0 when the mapping failed.
+/// Maps the trampoline once: `mov rax, 15` (SYS_rt_sigreturn), `syscall`. The page is never writable and executable at the same
+/// time. 0 when the system refuses it.
 fn restorer() -> u64 {
     if trampoline != 0 { return trampoline as u64 }
-    local p = syscall(SYS_MMAP, 0, 4096, PROT_RWX, MAP_PRIVATE_ANON, -1, 0)
+    local p = syscall(SYS_MMAP, 0, 4096, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
     if p < 0 { return 0 }
     local code = p as *u8
     code[0] = 0x48
@@ -76,6 +82,10 @@ fn restorer() -> u64 {
     code[6] = 0
     code[7] = 0x0f
     code[8] = 0x05
+    if syscall(SYS_MPROTECT, p, 4096, PROT_READ_EXEC) < 0 {
+        syscall(SYS_MUNMAP, p, 4096)
+        return 0
+    }
     trampoline = p as usize
     return p as u64
 }
